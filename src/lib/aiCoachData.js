@@ -36,7 +36,7 @@ export async function gatherCoachData(userId, goals, excludedDates = []) {
   const today = dateStr(0);
   const excludedSet = new Set(excludedDates);
 
-  const [weightResult, nutritionResult, statusResult] = await Promise.all([
+  const [weightResult, nutritionResult, statusResult, goalsResult, infoResult] = await Promise.all([
     supabase
       .from("weight_logs")
       .select("date, weight_kg")
@@ -57,6 +57,16 @@ export async function gatherCoachData(userId, goals, excludedDates = []) {
       .eq("user_id", userId)
       .gte("date", since)
       .lt("date", today),
+    supabase
+      .from("user_goals")
+      .select("goal_number, is_active, start_date, end_date, starting_weight_kg, target_weight_kg")
+      .eq("user_id", userId)
+      .order("goal_number"),
+    supabase
+      .from("user_info")
+      .select("date_of_birth, gender, height_cm")
+      .eq("user_id", userId)
+      .maybeSingle(),
   ]);
 
   const weightLogs = weightResult.data || [];
@@ -117,12 +127,44 @@ export async function gatherCoachData(userId, goals, excludedDates = []) {
     ? Math.round((metDays / includedStatus.length) * 100)
     : 0;
 
+  // Goals: the active row in user_goals is authoritative; the fields on
+  // `goals` (from user_info) are a legacy fallback for users without one.
+  const goalRows = goalsResult.data || [];
+  const activeGoalRow = goalRows.find((g) => g.is_active) ?? null;
+  const currentGoal = activeGoalRow
+    ? {
+        startDate: activeGoalRow.start_date,
+        startingWeight: toUnit(activeGoalRow.starting_weight_kg),
+        targetWeight: toUnit(activeGoalRow.target_weight_kg),
+      }
+    : null;
+  const previousGoals = goalRows
+    .filter((g) => !g.is_active)
+    .map((g) => ({
+      goalNumber: g.goal_number,
+      startDate: g.start_date,
+      endDate: g.end_date,
+      startingWeight: toUnit(g.starting_weight_kg),
+      targetWeight: toUnit(g.target_weight_kg),
+    }));
+
+  // Demographics live in user_info; the goals object only has them when the
+  // coach is opened from the Profile page, so fill the gaps from the fetch.
+  const info = infoResult.data ?? {};
+  const dob = info.date_of_birth ?? goals?.date_of_birth ?? null;
+  const age = dob
+    ? Math.floor((Date.now() - new Date(dob).getTime()) / 31557600000)
+    : goals?.age || null;
+
   // Convert weight goal fields to display unit
   const goalsForAgent = {
     ...goals,
+    age,
+    gender: info.gender ?? goals?.gender ?? null,
+    height_cm: info.height_cm ?? goals?.height_cm ?? null,
     weight_kg: toUnit(goals?.weight_kg),
-    starting_weight_kg: toUnit(goals?.starting_weight_kg),
-    target_weight_kg: toUnit(goals?.target_weight_kg),
+    starting_weight_kg: currentGoal?.startingWeight ?? toUnit(goals?.starting_weight_kg),
+    target_weight_kg: currentGoal?.targetWeight ?? toUnit(goals?.target_weight_kg),
   };
 
   return {
@@ -139,6 +181,8 @@ export async function gatherCoachData(userId, goals, excludedDates = []) {
     includedDays,
     adherencePct,
     goals: goalsForAgent,
+    currentGoal,
+    previousGoals,
   };
 }
 
