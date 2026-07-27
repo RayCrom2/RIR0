@@ -1,22 +1,36 @@
 import { useState, useEffect, useRef } from "react";
+import { searchOpenFoodFacts } from "../lib/openFoodFacts";
 
 const NUTRIENTS = [
-  { num: "208", label: "Calories", unit: "kcal", color: "#ff8c42" },
-  { num: "203", label: "Protein", unit: "g", color: "#4f8ef7" },
-  { num: "205", label: "Carbs", unit: "g", color: "#f7c948" },
-  { num: "204", label: "Fat", unit: "g", color: "#e05c5c" },
-  { num: "291", label: "Fiber", unit: "g", color: "#5cb85c" },
-  { num: "269", label: "Sugar", unit: "g", color: "#c87dd4" },
-  { num: "307", label: "Sodium", unit: "mg", color: "#888" },
+  { key: "calories", label: "Calories", unit: "kcal", color: "#ff8c42" },
+  { key: "protein", label: "Protein", unit: "g", color: "#4f8ef7" },
+  { key: "carbs", label: "Carbs", unit: "g", color: "#f7c948" },
+  { key: "fat", label: "Fat", unit: "g", color: "#e05c5c" },
+  { key: "fiber", label: "Fiber", unit: "g", color: "#5cb85c" },
+  { key: "sugar", label: "Sugar", unit: "g", color: "#c87dd4" },
+  { key: "sodium", label: "Sodium", unit: "mg", color: "#888" },
 ];
 
 const COLOR_A = "#ff8c42";
 const COLOR_B = "#667eea";
-const USDA_KEY = import.meta.env.VITE_USDA_API_KEY;
 
-function getVal(food, num) {
-  const n = food?.foodNutrients?.find((n) => n.nutrientNumber === num);
-  return n != null ? Math.round(n.value * 10) / 10 : null;
+// Normalizes a food's nutrient value to a per-100g basis so two foods with
+// different declared serving sizes can be compared on common ground.
+function getVal(food, key) {
+  if (!food) return null;
+  if (food.per100g && food.per100g[key] != null) {
+    return Math.round(food.per100g[key] * 10) / 10;
+  }
+  const raw = food.nutrients?.[key];
+  if (raw == null) return null;
+  if (food.servingWeightG) {
+    return Math.round(raw * (100 / food.servingWeightG) * 10) / 10;
+  }
+  return Math.round(raw * 10) / 10;
+}
+
+function isNormalizable(food) {
+  return !!(food?.per100g || food?.servingWeightG);
 }
 
 export default function NutrientCompare({ foodA, onClose, style: styleProp = {}, libraryFoods = [] }) {
@@ -36,11 +50,8 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(async () => {
       try {
-        const res = await fetch(
-          `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${USDA_KEY}&query=${encodeURIComponent(query)}&pageSize=6`
-        );
-        const data = await res.json();
-        setResults(data.foods || []);
+        const foods = await searchOpenFoodFacts(query, { pageSize: 6 });
+        setResults(foods);
       } catch { setResults([]); }
     }, 350);
   }, [query]);
@@ -67,6 +78,8 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
     minWidth: 340,
     ...styleProp,
   };
+
+  const anyNotNormalizable = !isNormalizable(foodA) || (foodB && !isNormalizable(foodB));
 
   return (
     <div ref={containerRef} style={containerStyle}>
@@ -101,6 +114,9 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
             </button>
           </div>
         )}
+        <p style={{ margin: "4px 0 0", fontSize: 10, color: "#aaa", textAlign: "center" }}>
+          Comparing per 100g{anyNotNormalizable ? " — some values shown per serving (no weight on file)" : ""}
+        </p>
       </div>
 
       {/* Search for food B */}
@@ -155,11 +171,11 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
             {results.length > 0 && (
               <>
                 <p style={{ margin: 0, padding: "5px 10px 3px", fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                  USDA Database
+                  Food Database
                 </p>
                 {results.map((f) => (
                   <button
-                    key={f.fdcId}
+                    key={f.id}
                     type="button"
                     onMouseDown={() => { setFoodB(f); setQuery(""); setResults([]); setShowResults(false); }}
                     style={{ display: "block", width: "100%", textAlign: "left", padding: "7px 10px", background: "none", border: "none", borderBottom: "1px solid #f0f0f0", cursor: "pointer", fontSize: 12 }}
@@ -176,9 +192,9 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
 
       {/* Bars */}
       <div style={{ borderTop: "1px solid #f0f0f0", paddingTop: 8 }}>
-        {NUTRIENTS.map(({ num, label, unit, color }) => {
-          const valA = getVal(foodA, num);
-          const valB = foodB ? getVal(foodB, num) : null;
+        {NUTRIENTS.map(({ key, label, unit, color }) => {
+          const valA = getVal(foodA, key);
+          const valB = foodB ? getVal(foodB, key) : null;
           if (valA === null && valB === null) return null;
           const aVal = valA ?? 0;
           const bVal = valB ?? 0;
@@ -187,7 +203,7 @@ export default function NutrientCompare({ foodA, onClose, style: styleProp = {},
           const pctB = foodB ? (bVal / total) * 100 : 0;
 
           return (
-            <div key={num} style={{ marginBottom: 10 }}>
+            <div key={key} style={{ marginBottom: 10 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 11, marginBottom: 3 }}>
                 <span style={{ color: COLOR_A, fontWeight: 700 }}>{aVal} {unit}</span>
                 <span style={{ color: "#888", fontSize: 10 }}>{label}</span>

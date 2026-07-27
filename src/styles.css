@@ -80,6 +80,27 @@ input:focus::placeholder {
     z-index: 100;
   }
   .app { padding-bottom: 72px; }
+  .nutrition-fab { bottom: 88px; }
+}
+
+.nutrition-fab {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--accent, #ff8c42);
+  color: #fff;
+  border: none;
+  font-size: 28px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(255, 140, 66, 0.4);
+  z-index: 120;
 }
 
 /* AI Coach prompt */

@@ -2,16 +2,16 @@ import { useRef, useEffect } from "react";
 import { MdEdit } from "react-icons/md";
 
 const NUTRIENTS = [
-  { num: "208", label: "Calories", unit: "kcal", color: "#ff8c42" },
-  { num: "203", label: "Protein", unit: "g", color: "#4f8ef7" },
-  { num: "205", label: "Carbs", unit: "g", color: "#f7c948" },
-  { num: "204", label: "Fat", unit: "g", color: "#e05c5c" },
-  { num: "291", label: "Fiber", unit: "g", color: "#5cb85c" },
-  { num: "269", label: "Sugar", unit: "g", color: "#c87dd4" },
-  { num: "307", label: "Sodium", unit: "mg", color: "#888" },
+  { key: "calories", label: "Calories", unit: "kcal", color: "#ff8c42" },
+  { key: "protein", label: "Protein", unit: "g", color: "#4f8ef7" },
+  { key: "carbs", label: "Carbs", unit: "g", color: "#f7c948" },
+  { key: "fat", label: "Fat", unit: "g", color: "#e05c5c" },
+  { key: "fiber", label: "Fiber", unit: "g", color: "#5cb85c" },
+  { key: "sugar", label: "Sugar", unit: "g", color: "#c87dd4" },
+  { key: "sodium", label: "Sodium", unit: "mg", color: "#888" },
 ];
 
-export default function UsdaNutrientCard({ food, scale = 1, inline = false, style: styleProp = {}, onCompare, onClose, onEdit }) {
+export default function NutrientCard({ food, scale = 1, inline = false, style: styleProp = {}, onCompare, onClose, onEdit }) {
   const containerRef = useRef(null);
 
   useEffect(() => {
@@ -25,9 +25,9 @@ export default function UsdaNutrientCard({ food, scale = 1, inline = false, styl
     return () => document.removeEventListener("mousedown", handleMouseDown);
   }, [onClose]);
 
-  const get = (num) => {
-    const n = food.foodNutrients?.find((n) => n.nutrientNumber === num);
-    return n != null ? Math.round(n.value * scale * 10) / 10 : null;
+  const get = (key) => {
+    const v = food.nutrients?.[key];
+    return v != null ? Math.round(v * scale * 10) / 10 : null;
   };
 
   const containerStyle = inline
@@ -77,12 +77,12 @@ export default function UsdaNutrientCard({ food, scale = 1, inline = false, styl
           </div>
         </>
       )}
-      {NUTRIENTS.map(({ num, label, unit, color }) => {
-        const val = get(num);
+      {NUTRIENTS.map(({ key, label, unit, color }) => {
+        const val = get(key);
         if (val === null) return null;
         return (
           <div
-            key={num}
+            key={key}
             style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5 }}
           >
             <span style={{ fontSize: 12, color: "#555" }}>{label}</span>
