@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { supabase } from "../lib/supabase";
+import { computeStreakFromStatusMap } from "../lib/streak";
 
 const MACROS = [
   { key: "calories", minKey: "calories_min", dirKey: "calories_dir", label: "Calories", unit: "kcal", color: "#ff8c42", defaultDir: "below" },
@@ -12,20 +13,6 @@ const MACROS = [
 
 function pad(n) { return String(n).padStart(2, "0"); }
 function ymd(year, month, day) { return `${year}-${pad(month + 1)}-${pad(day)}`; }
-
-function computeStreak(goalsByDate) {
-  const today = new Date();
-  let streak = 0;
-  let cursor = new Date(today);
-  cursor.setDate(cursor.getDate() - 1); // must include previous day
-  while (true) {
-    const key = `${cursor.getFullYear()}-${pad(cursor.getMonth() + 1)}-${pad(cursor.getDate())}`;
-    if (!goalsByDate[key]) break;
-    streak++;
-    cursor.setDate(cursor.getDate() - 1);
-  }
-  return streak;
-}
 
 export default function NutritionCalendar({ userId, onClose }) {
   const now = new Date();
@@ -66,7 +53,7 @@ export default function NutritionCalendar({ userId, onClose }) {
     });
   }, [userId, year, month]);
 
-  const streak = computeStreak(statusByDate);
+  const streak = computeStreakFromStatusMap(statusByDate);
 
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const firstDow = new Date(year, month, 1).getDay(); // 0=Sun

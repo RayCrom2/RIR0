@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { LuCalendar, LuScanLine } from "react-icons/lu";
+import { LuScanLine } from "react-icons/lu";
 import {
   MdEdit,
   MdKeyboardArrowUp,
@@ -9,17 +9,16 @@ import {
 import BarcodeScanner from "../components/BarcodeScanner";
 import { useAuth } from "../context/AuthContext";
 import { supabase } from "../lib/supabase";
-import UsdaNutrientCard from "../components/UsdaNutrientCard";
+import NutrientCard from "../components/NutrientCard";
+import { lookupOffProduct, searchOpenFoodFacts } from "../lib/openFoodFacts";
 import NutrientCompare from "../components/NutrientCompare";
 import NutritionCalendar from "../components/NutritionCalendar";
+import AddFoodSheet from "../components/AddFoodSheet";
 import AICoach from "../components/AICoach";
 import AICoachPrompt from "../components/AICoachPrompt";
 import { checkCoachStatus } from "../lib/aiCoachData";
+import { fetchStreak } from "../lib/streak";
 import { unpackMacros } from "../components/OnboardingModal";
-
-export const monthAbbr = new Date()
-  .toLocaleString("default", { month: "short" })
-  .toUpperCase();
 
 const VISIBLE_KEY = "nutrition_visible_macros";
 const GUEST_LOG_KEY = "rir0_guest_logs";
@@ -77,6 +76,27 @@ const SERVING_UNITS = ["g", "oz", "fl oz", "ml", "lb", "cup", "tbsp", "tsp"];
 const UNIT_TO_G = { g: 1, oz: 28.3495, lb: 453.592, kg: 1000 };
 const UNIT_TO_ML = { ml: 1, "fl oz": 29.5735, l: 1000 };
 const unitFactor = (u) => UNIT_TO_G[u] ?? UNIT_TO_ML[u] ?? null;
+
+// Converts a custom_foods row into the flat food shape shared with search/scan
+// results, so NutrientCard/NutrientCompare can treat all food sources uniformly.
+function toComparableFood(customFood) {
+  return {
+    id: customFood.id,
+    description: customFood.name,
+    servingSize: customFood.serving_amount,
+    servingSizeUnit: customFood.serving_unit,
+    servingWeightG: customFood.serving_weight_g ?? null,
+    nutrients: {
+      calories: customFood.calories,
+      protein: customFood.protein,
+      carbs: customFood.carbs,
+      fat: customFood.fat,
+      fiber: customFood.fiber,
+      sugar: customFood.sugar,
+    },
+  };
+}
+
 const LAST_UNIT_KEY = "rir0_last_serving_unit";
 const getLastUnit = () => localStorage.getItem(LAST_UNIT_KEY) || "g";
 
@@ -102,26 +122,6 @@ const EMPTY_FORM = {
   sugar: "",
   serving_amount: "",
   serving_unit: "g",
-};
-
-const USDA_KEY = import.meta.env.VITE_USDA_API_KEY;
-const USDA_NUTRIENTS = {
-  calories: "208",
-  protein: "203",
-  fat: "204",
-  carbs: "205",
-  fiber: "291",
-  sugar: "269",
-};
-const USDA_UNIT_MAP = {
-  G: "g",
-  ML: "ml",
-  OZ: "oz",
-  LB: "lb",
-  CUP: "cup",
-  TBSP: "tbsp",
-  TSP: "tsp",
-  "FL OZ": "fl oz",
 };
 
 const MACROS = [
@@ -363,12 +363,12 @@ export default function Nutrition() {
   const [goals, setGoals] = useState(DEFAULT_GOALS);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [usdaResults, setUsdaResults] = useState([]);
-  const [usdaQuery, setUsdaQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchQuery, setSearchQuery] = useState("");
   const [confirmHover, setConfirmHover] = useState(null);
   const [confirmEdit, setConfirmEdit] = useState(false);
-  const [usdaLoading, setUsdaLoading] = useState(false);
-  const [usdaOpen, setUsdaOpen] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [hoveredFood, setHoveredFood] = useState(null);
   const [hoveredLibraryId, setHoveredLibraryId] = useState(null);
   const [pinnedFood, setPinnedFood] = useState(null);
@@ -381,7 +381,7 @@ export default function Nutrition() {
   const [isMobile, setIsMobile] = useState(
     () => window.matchMedia("(max-width: 767px)").matches,
   );
-  const [selectedUsdaFood, setSelectedUsdaFood] = useState(null);
+  const [selectedFood, setSelectedFood] = useState(null);
   const [servingInput, setServingInput] = useState("");
   const [toast, setToast] = useState({
     visible: false,
@@ -421,9 +421,11 @@ export default function Nutrition() {
   const [goalAchievedBanner, setGoalAchievedBanner] = useState(false);
   const [activeGoalId, setActiveGoalId] = useState(null);
   const [aiCoachOpen, setAICoachOpen] = useState(false);
+  const [streak, setStreak] = useState(0);
+  const [addFoodOpen, setAddFoodOpen] = useState(false);
   const toastTimer = useRef(null);
   const menuRef = useRef(null);
-  const usdaRef = useRef(null);
+  const searchRef = useRef(null);
   const libraryRef = useRef(null);
   const pinnedSheetRef = useRef(null);
   const pinnedDragStart = useRef(null);
@@ -447,24 +449,24 @@ export default function Nutrition() {
     setGoals(updated);
     setGuestGoalsOpen(false);
   }
-  const usdaDebounce = useRef(null);
+  const searchDebounce = useRef(null);
   const containerRef = useRef(null);
 
   const visibleMacroList = MACROS.filter((m) => visibleMacros.has(m.key));
 
-  const usdaScale = (() => {
-    if (!selectedUsdaFood) return 1;
-    if (!selectedUsdaFood.servingSize) return Number(servingInput) || 1;
+  const selectedFoodScale = (() => {
+    if (!selectedFood) return 1;
+    if (!selectedFood.servingSize) return Number(servingInput) || 1;
     if (isFromBarcode && unitFactor(barcodeUnit) != null) {
       const origFactor =
-        unitFactor((selectedUsdaFood.servingSizeUnit || "g").toLowerCase()) ??
+        unitFactor((selectedFood.servingSizeUnit || "g").toLowerCase()) ??
         1;
       return (
         ((Number(servingInput) || 0) * unitFactor(barcodeUnit)) /
-        (selectedUsdaFood.servingSize * origFactor)
+        (selectedFood.servingSize * origFactor)
       );
     }
-    return (Number(servingInput) || 0) / selectedUsdaFood.servingSize;
+    return (Number(servingInput) || 0) / selectedFood.servingSize;
   })();
 
   const filteredSortedFoods = (() => {
@@ -521,8 +523,8 @@ export default function Nutrition() {
     function handleClickOutside(e) {
       if (menuRef.current && !menuRef.current.contains(e.target))
         setMenuOpen(false);
-      if (usdaRef.current && !usdaRef.current.contains(e.target))
-        setUsdaOpen(false);
+      if (searchRef.current && !searchRef.current.contains(e.target))
+        setSearchOpen(false);
     }
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
@@ -693,6 +695,15 @@ export default function Nutrition() {
     });
   }, [user, loading, goals]);
 
+  // ── logging streak (consecutive prior days with goals met)
+  useEffect(() => {
+    if (!user) {
+      setStreak(0);
+      return;
+    }
+    fetchStreak(user.id).then(setStreak);
+  }, [user]);
+
   async function saveMacroPrefs(visible) {
     if (!user) {
       console.warn("saveMacroPrefs: no user");
@@ -719,81 +730,13 @@ export default function Nutrition() {
     setScannerOpen(false);
     showToast("Looking up product…", "#888");
     try {
-      const res = await fetch(
-        `https://world.openfoodfacts.org/api/v0/product/${barcode}.json`,
-      );
-      const json = await res.json();
-      if (json.status !== 1 || !json.product) {
+      const food = await lookupOffProduct(barcode);
+      if (!food) {
         showToast("Product not found — try searching manually", "#e05c5c");
         return;
       }
-      const p = json.product;
-      const n = p.nutriments || {};
-      const qty = Number(p.serving_quantity) || 0;
-      const suffix = qty > 0 ? "_serving" : "_100g";
-      const servingUnit = (() => {
-        if (p.serving_quantity_unit)
-          return p.serving_quantity_unit.toLowerCase();
-        if (!p.serving_size) return "g";
-        const pairs = [...p.serving_size.matchAll(/([\d.]+)\s*([a-zA-Z]+)/g)];
-        // Prefer the pair whose number matches serving_quantity (e.g. "25 g" in "1 tbsp (25 g)")
-        const match = pairs.find(
-          ([, num]) => qty > 0 && Math.abs(Number(num) - qty) < 0.5,
-        );
-        return (match ? match[2] : pairs[0]?.[2] || "g").toLowerCase();
-      })();
-      let displaySize = qty > 0 ? qty : 100;
-      let displayUnit = qty > 0 ? servingUnit : "g";
-      // Open Food Facts often converts fl oz → g (1 fl oz = 28.3495g).
-      // Detect that by checking if the gram value is within 2% of a whole fl oz count,
-      // and snap back so beverages show a clean unit instead of e.g. "340.194 g".
-      if (displayUnit === "g" && displaySize > 0) {
-        const flOzEquiv = displaySize / 28.3495;
-        if (
-          flOzEquiv >= 0.5 &&
-          Math.abs(flOzEquiv - Math.round(flOzEquiv)) < 0.02
-        ) {
-          displaySize = Math.round(flOzEquiv);
-          displayUnit = "fl oz";
-        } else {
-          displaySize = Math.round(displaySize * 10) / 10;
-        }
-      }
-      const food = {
-        description:
-          p.product_name || p.abbreviated_product_name || "Unknown product",
-        brandOwner: p.brands || null,
-        servingSize: displaySize,
-        servingSizeUnit: displayUnit,
-        foodNutrients: [
-          {
-            nutrientNumber: "208",
-            value: n[`energy-kcal${suffix}`] ?? n["energy-kcal_100g"] ?? 0,
-          },
-          {
-            nutrientNumber: "203",
-            value: n[`proteins${suffix}`] ?? n["proteins_100g"] ?? 0,
-          },
-          {
-            nutrientNumber: "204",
-            value: n[`fat${suffix}`] ?? n["fat_100g"] ?? 0,
-          },
-          {
-            nutrientNumber: "205",
-            value: n[`carbohydrates${suffix}`] ?? n["carbohydrates_100g"] ?? 0,
-          },
-          {
-            nutrientNumber: "291",
-            value: n[`fiber${suffix}`] ?? n["fiber_100g"] ?? 0,
-          },
-          {
-            nutrientNumber: "269",
-            value: n[`sugars${suffix}`] ?? n["sugars_100g"] ?? 0,
-          },
-        ],
-      };
       const origUnit = food.servingSizeUnit.toLowerCase();
-      setSelectedUsdaFood(food);
+      setSelectedFood(food);
       setServingInput(String(food.servingSize));
       setIsFromBarcode(true);
       setBarcodeUnit(unitFactor(origUnit) != null ? origUnit : "g");
@@ -802,61 +745,52 @@ export default function Nutrition() {
     }
   }
 
-  async function searchUSDA(query) {
-    setUsdaLoading(true);
+  async function searchFoods(query) {
+    setSearchLoading(true);
     try {
-      const res = await fetch(
-        `https://api.nal.usda.gov/fdc/v1/foods/search?query=${encodeURIComponent(query)}&pageSize=10&api_key=${USDA_KEY}`,
-      );
-      const json = await res.json();
-      setUsdaResults(json.foods || []);
-      setUsdaOpen((json.foods || []).length > 0);
+      const foods = await searchOpenFoodFacts(query);
+      setSearchResults(foods);
+      setSearchOpen(foods.length > 0);
     } catch {
-      setUsdaResults([]);
+      setSearchResults([]);
     } finally {
-      setUsdaLoading(false);
+      setSearchLoading(false);
     }
   }
 
-  function applyUSDAFood(food) {
-    setSelectedUsdaFood(food);
+  function selectSearchResult(food) {
+    setSelectedFood(food);
     setServingInput(food.servingSize ? String(food.servingSize) : "1");
     setIsFromBarcode(false);
-    setUsdaOpen(false);
-    setUsdaResults([]);
+    setSearchOpen(false);
+    setSearchResults([]);
     setHoveredFood(null);
-    setUsdaQuery("");
+    setSearchQuery("");
   }
 
-  function handleAddFromUsda() {
-    if (!selectedUsdaFood) return;
+  function handleLogSelectedFood() {
+    if (!selectedFood) return;
     showToast("Logging food...", "#e0ba21");
     let scale, unit;
     if (
       isFromBarcode &&
       unitFactor(barcodeUnit) != null &&
-      selectedUsdaFood.servingSize
+      selectedFood.servingSize
     ) {
       const origFactor =
-        unitFactor((selectedUsdaFood.servingSizeUnit || "g").toLowerCase()) ??
+        unitFactor((selectedFood.servingSizeUnit || "g").toLowerCase()) ??
         1;
       scale =
         ((Number(servingInput) || 0) * unitFactor(barcodeUnit)) /
-        (selectedUsdaFood.servingSize * origFactor);
+        (selectedFood.servingSize * origFactor);
       unit = barcodeUnit;
     } else {
-      scale = selectedUsdaFood.servingSize
-        ? (Number(servingInput) || 0) / selectedUsdaFood.servingSize
+      scale = selectedFood.servingSize
+        ? (Number(servingInput) || 0) / selectedFood.servingSize
         : Number(servingInput) || 1;
-      const rawUnit = (selectedUsdaFood.servingSizeUnit || "G").toUpperCase();
-      unit = USDA_UNIT_MAP[rawUnit] || "g";
+      unit = (selectedFood.servingSizeUnit || "g").toLowerCase();
     }
-    const get = (num) => {
-      const n = selectedUsdaFood.foodNutrients?.find(
-        (n) => n.nutrientNumber === num,
-      );
-      return n ? Math.round(n.value * scale * 10) / 10 : 0;
-    };
+    const get = (key) => Math.round((selectedFood.nutrients?.[key] || 0) * scale * 10) / 10;
 
     if (!user) {
       const now = new Date();
@@ -868,21 +802,21 @@ export default function Nutrition() {
           minute: "2-digit",
           hour12: true,
         }),
-        food_name: selectedUsdaFood.description,
-        calories: Math.round(get(USDA_NUTRIENTS.calories)),
-        protein: get(USDA_NUTRIENTS.protein),
-        fat: get(USDA_NUTRIENTS.fat),
-        carbs: get(USDA_NUTRIENTS.carbs),
-        fiber: get(USDA_NUTRIENTS.fiber),
-        sugar: get(USDA_NUTRIENTS.sugar),
+        food_name: selectedFood.description,
+        calories: Math.round(get("calories")),
+        protein: get("protein"),
+        fat: get("fat"),
+        carbs: get("carbs"),
+        fiber: get("fiber"),
+        sugar: get("sugar"),
         serving_amount: Number(servingInput) || null,
-        serving_unit: selectedUsdaFood.servingSize ? unit : "×",
+        serving_unit: selectedFood.servingSize ? unit : "×",
       };
       const next = [...entries, entry];
       setEntries(next);
       saveGuestEntries(next);
       showToast("Logged! Sign in to save permanently");
-      setSelectedUsdaFood(null);
+      setSelectedFood(null);
       setServingInput("");
       return;
     }
@@ -900,15 +834,15 @@ export default function Nutrition() {
           minute: "2-digit",
           hour12: true,
         }),
-        food_name: selectedUsdaFood.description,
-        calories: Math.round(get(USDA_NUTRIENTS.calories)),
-        protein: get(USDA_NUTRIENTS.protein),
-        fat: get(USDA_NUTRIENTS.fat),
-        carbs: get(USDA_NUTRIENTS.carbs),
-        fiber: get(USDA_NUTRIENTS.fiber),
-        sugar: get(USDA_NUTRIENTS.sugar),
+        food_name: selectedFood.description,
+        calories: Math.round(get("calories")),
+        protein: get("protein"),
+        fat: get("fat"),
+        carbs: get("carbs"),
+        fiber: get("fiber"),
+        sugar: get("sugar"),
         serving_amount: Number(servingInput) || null,
-        serving_unit: selectedUsdaFood.servingSize ? unit : "×",
+        serving_unit: selectedFood.servingSize ? unit : "×",
       };
       const { data } = await supabase
         .from("nutrition_logs")
@@ -921,7 +855,7 @@ export default function Nutrition() {
         upsertDailyStatus(todayStr(), next, goals, u.id);
         showToast("Food logged successfully");
       }
-      setSelectedUsdaFood(null);
+      setSelectedFood(null);
       setServingInput("");
     });
   }
@@ -1634,29 +1568,97 @@ export default function Nutrition() {
     return acc;
   }, {});
 
-  const today = new Date().toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
+  function macroDisplay(m) {
+    const consumed = totals[m.key];
+    const rawMax = goals[m.key];
+    const minVal = goals[m.minKey] ?? null;
+    const isTracked = !!(rawMax || minVal);
+    const maxVal = rawMax || 1;
+    const pct = isTracked ? Math.min(100, (consumed / maxVal) * 100) : 0;
+    const minPct =
+      isTracked && minVal != null ? Math.min(100, (minVal / maxVal) * 100) : null;
+    const over = isTracked && consumed > maxVal;
+    const under = isTracked && minVal != null && consumed < minVal;
+    const dir = goals[m.dirKey] ?? m.defaultDir;
+    let statusColor;
+    if (!isTracked) {
+      statusColor = "#aaa";
+    } else if (minVal != null) {
+      statusColor = over ? "#e05c5c" : under ? "#f0a500" : "#5cb85c";
+    } else {
+      const met = dir === "above" ? consumed >= maxVal : consumed <= maxVal;
+      statusColor = met ? "#5cb85c" : "#e05c5c";
+    }
+    const actualPct = isTracked ? Math.min(100, (actualTotals[m.key] / maxVal) * 100) : 0;
+    const plannedPct = isTracked ? Math.min(100 - actualPct, pct - actualPct) : 0;
+    return { consumed, maxVal, minVal, isTracked, pct, minPct, actualPct, plannedPct, statusColor };
+  }
 
   return (
     <div style={{ maxWidth: 860, margin: "0 auto", padding: "0 8px" }}>
-      <div style={{ display: "flex" }}>
-        <p className="font-bold text-[2rem] mb-1">Nutrition Tracker</p>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
         <button
-          className="relative inline-flex items-center justify-center ml-auto cursor-pointer"
           onClick={() => setCalendarOpen(true)}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            background: "none",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
+            color: "#111",
+          }}
         >
-          <LuCalendar size={45} />
-          <span className="absolute bottom-[15px] text-[11px] font-bold leading-none">
-            {monthAbbr}
-          </span>
+          <span className="font-bold text-[2rem]">Today</span>
+          <MdKeyboardArrowDown size={26} />
         </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            onClick={() => {
+              if (planMode) {
+                if (plannedEntries.length > 0) setPlanExitOpen(true);
+                else setPlanMode(false);
+              } else {
+                setPlanMode(true);
+              }
+            }}
+            style={{
+              background: planMode ? "#eff6ff" : "none",
+              color: planMode ? "#4f8ef7" : "#888",
+              border: planMode ? "1.5px solid #93c5fd" : "1px solid #e0e0e0",
+              borderRadius: 20,
+              height: 36,
+              padding: "0 12px",
+              fontSize: 13,
+              fontWeight: planMode ? 700 : 500,
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+            title={planMode ? "Exit plan mode" : "Plan your meals"}
+          >
+            {planMode ? "Planning…" : "Plan"}
+          </button>
+          {streak > 0 && (
+            <span
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
+                background: "#fff8f0",
+                color: "#ff8c42",
+                fontWeight: 700,
+                fontSize: 14,
+                borderRadius: 20,
+                padding: "6px 12px",
+              }}
+            >
+              ⚡ {streak}
+            </span>
+          )}
+        </div>
       </div>
-      <p style={{ color: "#888", marginBottom: 20, fontSize: 14 }}>
-        {today} — entries reset each day
-      </p>
 
       {!user && (
         <div
@@ -1709,62 +1711,123 @@ export default function Nutrition() {
         }}
       />
 
-      {/* Daily Progress Bars */}
+      {/* Calories card */}
       <div
-        id="nutrientBars"
+        style={{
+          background: "#fff",
+          borderRadius: 10,
+          padding: "16px 20px",
+          boxShadow: "0 4px 14px rgba(0,0,0,0.07)",
+          marginBottom: 16,
+          border: planMode ? "1.5px solid #93c5fd" : "1.5px solid transparent",
+          transition: "border-color 0.2s",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+          <span
+            style={{
+              fontSize: 13,
+              fontWeight: 600,
+              color: "#888",
+              textTransform: "uppercase",
+              letterSpacing: "0.05em",
+            }}
+          >
+            {planMode && (
+              <span style={{ color: "#4f8ef7", marginRight: 6 }}>
+                Planning ·
+              </span>
+            )}
+            Calories
+          </span>
+          {!user && (
+            <button
+              onClick={openGuestGoals}
+              style={{
+                fontSize: 11,
+                color: "#888",
+                background: "#f0f0f0",
+                border: "none",
+                borderRadius: 6,
+                padding: "3px 9px",
+                cursor: "pointer",
+                fontWeight: 600,
+              }}
+            >
+              Set goals
+            </button>
+          )}
+        </div>
+        {!entriesLoaded ? (
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+              <div className="skeleton-shimmer" style={{ width: 90, height: 16, borderRadius: 4 }} />
+              <div className="skeleton-shimmer" style={{ width: 70, height: 16, borderRadius: 4 }} />
+            </div>
+            <div className="skeleton-shimmer" style={{ height: 12, borderRadius: 99 }} />
+          </div>
+        ) : entriesError ? (
+          <p style={{ color: "#e05c5c", fontSize: 13, margin: 0, padding: "4px 0" }}>
+            Unable to fetch — check your connection and try again.
+          </p>
+        ) : (
+          (() => {
+            const m = MACROS.find((mm) => mm.key === "calories");
+            const d = macroDisplay(m);
+            return (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+                  <span style={{ fontSize: 22, fontWeight: 700, color: "#333" }}>
+                    {d.consumed.toFixed(0)}
+                    <span style={{ fontSize: 13, fontWeight: 500, color: "#aaa", marginLeft: 4 }}>{m.unit}</span>
+                  </span>
+                  <span style={{ fontSize: 13, color: d.statusColor, fontWeight: d.isTracked ? 600 : 400 }}>
+                    {d.isTracked
+                      ? `/ ${d.minVal != null ? `${d.minVal}–${d.maxVal}` : d.maxVal} ${m.unit}`
+                      : m.unit}
+                  </span>
+                </div>
+                <div style={{ height: 12, background: "#f0f0f0", borderRadius: 99, position: "relative", overflow: "hidden" }}>
+                  {d.isTracked && (
+                    <>
+                      <div style={{ position: "absolute", left: 0, top: 0, height: "100%", width: `${d.actualPct}%`, background: m.color, transition: "width 0.3s ease" }} />
+                      {d.plannedPct > 0 && (
+                        <div style={{ position: "absolute", left: `${d.actualPct}%`, top: 0, height: "100%", width: `${d.plannedPct}%`, background: "#93c5fd", transition: "width 0.3s ease" }} />
+                      )}
+                    </>
+                  )}
+                  {d.minPct != null && (
+                    <div style={{ position: "absolute", left: `${d.minPct}%`, top: -1, bottom: -1, width: 2, background: "rgba(0,0,0,0.25)", borderRadius: 1, zIndex: 1 }} />
+                  )}
+                </div>
+              </div>
+            );
+          })()
+        )}
+      </div>
+
+      {/* Macro stat-row card */}
+      <div
         style={{
           background: "#fff",
           borderRadius: 10,
           padding: "16px 20px",
           boxShadow: "0 4px 14px rgba(0,0,0,0.07)",
           marginBottom: 24,
-          border: planMode ? "1.5px solid #93c5fd" : "1.5px solid transparent",
-          transition: "border-color 0.2s",
         }}
       >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 14,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                color: "#888",
-                textTransform: "uppercase",
-                letterSpacing: "0.05em",
-              }}
-            >
-              {planMode && (
-                <span style={{ color: "#4f8ef7", marginRight: 6 }}>
-                  Planning ·
-                </span>
-              )}
-              Daily Progress
-            </span>
-            {!user && (
-              <button
-                onClick={openGuestGoals}
-                style={{
-                  fontSize: 11,
-                  color: "#888",
-                  background: "#f0f0f0",
-                  border: "none",
-                  borderRadius: 6,
-                  padding: "3px 9px",
-                  cursor: "pointer",
-                  fontWeight: 600,
-                }}
-              >
-                Set goals
-              </button>
-            )}
-          </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <span
+            style={{
+              fontSize: 13,
+              fontWeight: 600,
+              color: "#888",
+              textTransform: "uppercase",
+              letterSpacing: "0.05em",
+            }}
+          >
+            Macros
+          </span>
           <div ref={menuRef} style={{ position: "relative" }}>
             <button
               onClick={() => setMenuOpen((o) => !o)}
@@ -1809,7 +1872,7 @@ export default function Nutrition() {
                 >
                   Show macros
                 </p>
-                {MACROS.map((m) => (
+                {MACROS.filter((m) => m.key !== "calories").map((m) => (
                   <label
                     key={m.key}
                     style={{
@@ -1854,181 +1917,56 @@ export default function Nutrition() {
             )}
           </div>
         </div>
-        {!entriesLoaded ? (
-          visibleMacroList.map((m) => (
-            <div key={m.key} style={{ marginBottom: 14 }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  marginBottom: 5,
-                }}
-              >
-                <div
-                  className="skeleton-shimmer"
-                  style={{ width: 72, height: 13, borderRadius: 4 }}
-                />
-                <div
-                  className="skeleton-shimmer"
-                  style={{ width: 60, height: 13, borderRadius: 4 }}
-                />
-              </div>
-              <div
-                className="skeleton-shimmer"
-                style={{ height: 8, borderRadius: 99 }}
-              />
-            </div>
-          ))
-        ) : entriesError ? (
-          <p
-            style={{
-              color: "#e05c5c",
-              fontSize: 13,
-              margin: 0,
-              padding: "4px 0",
-            }}
-          >
-            Unable to fetch — check your connection and try again.
-          </p>
-        ) : (
-          visibleMacroList.map((m) => {
-            const consumed = totals[m.key];
-            const rawMax = goals[m.key];
-            const minVal = goals[m.minKey] ?? null;
-            const isTracked = !!(rawMax || minVal);
-            const maxVal = rawMax || 1;
-            const pct = isTracked
-              ? Math.min(100, (consumed / maxVal) * 100)
-              : 0;
-            const minPct =
-              isTracked && minVal != null
-                ? Math.min(100, (minVal / maxVal) * 100)
-                : null;
-            const over = isTracked && consumed > maxVal;
-            const under = isTracked && minVal != null && consumed < minVal;
-
-            const dir = goals[m.dirKey] ?? m.defaultDir;
-            let statusColor;
-            if (!isTracked) {
-              statusColor = "#aaa";
-            } else if (minVal != null) {
-              statusColor = over ? "#e05c5c" : under ? "#f0a500" : "#5cb85c";
-            } else {
-              const met =
-                dir === "above" ? consumed >= maxVal : consumed <= maxVal;
-              statusColor = met ? "#5cb85c" : "#e05c5c";
-            }
-
-            return (
-              <div key={m.key} style={{ marginBottom: 14 }}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "baseline",
-                    marginBottom: 5,
-                    fontSize: 13,
-                  }}
-                >
-                  <span
-                    style={{
-                      fontWeight: 600,
-                      color: "#333",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 7,
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 8,
-                        height: 8,
-                        borderRadius: "50%",
-                        background: m.color,
-                        display: "inline-block",
-                        flexShrink: 0,
-                      }}
-                    />
-                    {m.label}
-                  </span>
-                  <span
-                    style={{
-                      color: statusColor,
-                      fontWeight: isTracked ? 600 : 400,
-                    }}
-                  >
-                    {m.key === "calories"
-                      ? consumed.toFixed(0)
-                      : consumed.toFixed(1)}{" "}
-                    {isTracked
-                      ? `/ ${minVal != null ? `${minVal}–${maxVal}` : maxVal} ${m.unit}`
-                      : m.unit}
-                  </span>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(80px, 1fr))", gap: 16 }}>
+          {!entriesLoaded ? (
+            visibleMacroList
+              .filter((m) => m.key !== "calories")
+              .map((m) => (
+                <div key={m.key}>
+                  <div className="skeleton-shimmer" style={{ width: 50, height: 12, borderRadius: 4, marginBottom: 6 }} />
+                  <div className="skeleton-shimmer" style={{ width: 30, height: 18, borderRadius: 4, marginBottom: 6 }} />
+                  <div className="skeleton-shimmer" style={{ height: 5, borderRadius: 99 }} />
                 </div>
-                <div
-                  style={{
-                    height: 8,
-                    background: "#f0f0f0",
-                    borderRadius: 99,
-                    position: "relative",
-                    overflow: "hidden",
-                  }}
-                >
-                  {isTracked &&
-                    (() => {
-                      const actualPct = Math.min(
-                        100,
-                        (actualTotals[m.key] / maxVal) * 100,
-                      );
-                      const plannedPct = Math.min(100 - actualPct, pct - actualPct);
-                      return (
+              ))
+          ) : entriesError ? (
+            <p style={{ color: "#e05c5c", fontSize: 13, margin: 0, padding: "4px 0", gridColumn: "1 / -1" }}>
+              Unable to fetch — check your connection and try again.
+            </p>
+          ) : (
+            visibleMacroList
+              .filter((m) => m.key !== "calories")
+              .map((m) => {
+                const d = macroDisplay(m);
+                return (
+                  <div key={m.key}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 4 }}>
+                      <span style={{ width: 7, height: 7, borderRadius: "50%", background: m.color, display: "inline-block", flexShrink: 0 }} />
+                      <span style={{ fontSize: 11, color: "#888", fontWeight: 600 }}>{m.label}</span>
+                    </div>
+                    <div style={{ fontSize: 15, fontWeight: 700, color: d.statusColor, marginBottom: 5 }}>
+                      {d.consumed.toFixed(1)}
+                      <span style={{ fontSize: 11, fontWeight: 500, color: "#aaa" }}>
+                        {" "}/{d.isTracked ? (d.minVal != null ? `${d.minVal}–${d.maxVal}` : d.maxVal) : ""} {m.unit}
+                      </span>
+                    </div>
+                    <div style={{ height: 5, background: "#f0f0f0", borderRadius: 99, position: "relative", overflow: "hidden" }}>
+                      {d.isTracked && (
                         <>
-                          <div
-                            style={{
-                              position: "absolute",
-                              left: 0,
-                              top: 0,
-                              height: "100%",
-                              width: `${actualPct}%`,
-                              background: m.color,
-                              transition: "width 0.3s ease",
-                            }}
-                          />
-                          {plannedPct > 0 && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                left: `${actualPct}%`,
-                                top: 0,
-                                height: "100%",
-                                width: `${plannedPct}%`,
-                                background: "#93c5fd",
-                                transition: "width 0.3s ease",
-                              }}
-                            />
+                          <div style={{ position: "absolute", left: 0, top: 0, height: "100%", width: `${d.actualPct}%`, background: m.color, transition: "width 0.3s ease" }} />
+                          {d.plannedPct > 0 && (
+                            <div style={{ position: "absolute", left: `${d.actualPct}%`, top: 0, height: "100%", width: `${d.plannedPct}%`, background: "#93c5fd", transition: "width 0.3s ease" }} />
                           )}
                         </>
-                      );
-                    })()}
-                  {minPct != null && (
-                    <div
-                      style={{
-                        position: "absolute",
-                        left: `${minPct}%`,
-                        top: -1,
-                        bottom: -1,
-                        width: 2,
-                        background: "rgba(0,0,0,0.25)",
-                        borderRadius: 1,
-                        zIndex: 1,
-                      }}
-                    />
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
+                      )}
+                      {d.minPct != null && (
+                        <div style={{ position: "absolute", left: `${d.minPct}%`, top: -1, bottom: -1, width: 2, background: "rgba(0,0,0,0.25)", borderRadius: 1, zIndex: 1 }} />
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+          )}
+        </div>
       </div>
 
       {/* Daily weigh-in prompt */}
@@ -2148,41 +2086,55 @@ export default function Nutrition() {
           </div>
         )}
 
-      {/* Entry Form */}
+      <button
+        type="button"
+        className="nutrition-fab"
+        onClick={() => setAddFoodOpen(true)}
+        title="Add food"
+      >
+        +
+      </button>
+
+      <AddFoodSheet
+        open={addFoodOpen}
+        onClose={() => {
+          setAddFoodOpen(false);
+          setPinnedFood(null);
+          setPinnedLibraryFood(null);
+          setHoveredFood(null);
+          setHoveredLibraryId(null);
+          setCompareFood(null);
+        }}
+      >
       <div
         ref={containerRef}
         style={{
           position: "relative",
-          background: "#fff",
-          borderRadius: 10,
-          padding: "16px 20px",
-          boxShadow: "0 4px 14px rgba(0,0,0,0.07)",
-          marginBottom: 24,
         }}
       >
         <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-          <div ref={usdaRef} style={{ position: "relative", flex: 1 }}>
+          <div ref={searchRef} style={{ position: "relative", flex: 1 }}>
             <input
-              placeholder="Search USDA food database…"
-              value={usdaQuery}
+              placeholder="Search food database…"
+              value={searchQuery}
               onChange={(e) => {
                 const q = e.target.value;
-                setUsdaQuery(q);
-                clearTimeout(usdaDebounce.current);
+                setSearchQuery(q);
+                clearTimeout(searchDebounce.current);
                 if (q.trim().length >= 2) {
-                  usdaDebounce.current = setTimeout(
-                    () => searchUSDA(q.trim()),
+                  searchDebounce.current = setTimeout(
+                    () => searchFoods(q.trim()),
                     400,
                   );
                 } else {
-                  setUsdaResults([]);
-                  setUsdaOpen(false);
+                  setSearchResults([]);
+                  setSearchOpen(false);
                 }
               }}
               style={inputStyle({ width: "100%", boxSizing: "border-box" })}
               autoComplete="off"
             />
-            {usdaLoading && (
+            {searchLoading && (
               <div
                 style={{
                   position: "absolute",
@@ -2199,10 +2151,10 @@ export default function Nutrition() {
                   color: "#aaa",
                 }}
               >
-                Searching USDA…
+                Searching…
               </div>
             )}
-            {usdaOpen && usdaResults.length > 0 && (
+            {searchOpen && searchResults.length > 0 && (
               <div
                 style={{
                   position: "absolute",
@@ -2218,13 +2170,11 @@ export default function Nutrition() {
                   overflowY: "auto",
                 }}
               >
-                {usdaResults.map((food) => {
-                  const kcal = food.foodNutrients?.find(
-                    (n) => n.nutrientNumber === "208",
-                  )?.value;
+                {searchResults.map((food) => {
+                  const kcal = food.nutrients?.calories;
                   return (
                     <div
-                      key={food.fdcId}
+                      key={food.id}
                       onMouseEnter={() => {
                         if (!isMobile) setHoveredFood(food);
                       }}
@@ -2239,7 +2189,7 @@ export default function Nutrition() {
                     >
                       <button
                         type="button"
-                        onMouseDown={() => applyUSDAFood(food)}
+                        onMouseDown={() => selectSearchResult(food)}
                         style={{
                           flex: 1,
                           textAlign: "left",
@@ -2282,8 +2232,8 @@ export default function Nutrition() {
                         onMouseDown={(e) => {
                           e.stopPropagation();
                           setCompareFood(food);
-                          setUsdaOpen(false);
-                          setUsdaResults([]);
+                          setSearchOpen(false);
+                          setSearchResults([]);
                           setHoveredFood(null);
                         }}
                         style={{
@@ -2339,32 +2289,6 @@ export default function Nutrition() {
           >
             {formOpen ? "−" : "+"}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (planMode) {
-                if (plannedEntries.length > 0) setPlanExitOpen(true);
-                else setPlanMode(false);
-              } else {
-                setPlanMode(true);
-              }
-            }}
-            style={{
-              background: planMode ? "#eff6ff" : "none",
-              color: planMode ? "#4f8ef7" : "#888",
-              border: planMode ? "1.5px solid #93c5fd" : "1px solid #e0e0e0",
-              borderRadius: 8,
-              height: 38,
-              padding: "0 12px",
-              fontSize: 13,
-              fontWeight: planMode ? 700 : 500,
-              cursor: "pointer",
-              flexShrink: 0,
-            }}
-            title={planMode ? "Exit plan mode" : "Plan your meals"}
-          >
-            {planMode ? "Planning…" : "Plan"}
-          </button>
           {isMobile && (
             <button
               type="button"
@@ -2414,7 +2338,7 @@ export default function Nutrition() {
           </button>
         </div>
 
-        {selectedUsdaFood && (
+        {selectedFood && (
           <div
             style={{
               marginTop: 14,
@@ -2440,18 +2364,18 @@ export default function Nutrition() {
                     color: "#333",
                   }}
                 >
-                  {selectedUsdaFood.description}
+                  {selectedFood.description}
                 </p>
-                {selectedUsdaFood.brandOwner && (
+                {selectedFood.brandOwner && (
                   <p style={{ margin: "2px 0 0", fontSize: 12, color: "#aaa" }}>
-                    {selectedUsdaFood.brandOwner}
+                    {selectedFood.brandOwner}
                   </p>
                 )}
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  setSelectedUsdaFood(null);
+                  setSelectedFood(null);
                   setServingInput("");
                 }}
                 style={{
@@ -2479,7 +2403,7 @@ export default function Nutrition() {
               <span style={{ fontSize: 13, color: "#555", flexShrink: 0 }}>
                 Serving size
               </span>
-              {selectedUsdaFood.servingSize ? (
+              {selectedFood.servingSize ? (
                 <div style={{ display: "flex" }}>
                   <input
                     type="number"
@@ -2500,7 +2424,7 @@ export default function Nutrition() {
                   />
                   {isFromBarcode &&
                   unitFactor(
-                    (selectedUsdaFood.servingSizeUnit || "g").toLowerCase(),
+                    (selectedFood.servingSizeUnit || "g").toLowerCase(),
                   ) != null ? (
                     <select
                       value={barcodeUnit}
@@ -2519,7 +2443,7 @@ export default function Nutrition() {
                       }}
                     >
                       {(UNIT_TO_ML[
-                        (selectedUsdaFood.servingSizeUnit || "g").toLowerCase()
+                        (selectedFood.servingSizeUnit || "g").toLowerCase()
                       ]
                         ? Object.keys(UNIT_TO_ML)
                         : Object.keys(UNIT_TO_G)
@@ -2543,7 +2467,7 @@ export default function Nutrition() {
                         alignItems: "center",
                       }}
                     >
-                      {(selectedUsdaFood.servingSizeUnit || "g").toLowerCase()}
+                      {(selectedFood.servingSizeUnit || "g").toLowerCase()}
                     </span>
                   )}
                 </div>
@@ -2584,15 +2508,15 @@ export default function Nutrition() {
               )}
             </div>
 
-            <UsdaNutrientCard
-              food={selectedUsdaFood}
-              scale={usdaScale}
+            <NutrientCard
+              food={selectedFood}
+              scale={selectedFoodScale}
               inline
             />
 
             <button
               type="button"
-              onClick={handleAddFromUsda}
+              onClick={handleLogSelectedFood}
               style={{
                 marginTop: 12,
                 background: "#ff8c42",
@@ -2761,20 +2685,7 @@ export default function Nutrition() {
                     </p>
                   )}
                   {filteredSortedFoods.map((food) => {
-                    const normalizedFood = {
-                      id: food.id,
-                      description: food.name,
-                      servingSize: food.serving_amount,
-                      servingSizeUnit: food.serving_unit,
-                      foodNutrients: [
-                        { nutrientNumber: "208", value: food.calories },
-                        { nutrientNumber: "203", value: food.protein },
-                        { nutrientNumber: "205", value: food.carbs },
-                        { nutrientNumber: "204", value: food.fat },
-                        { nutrientNumber: "291", value: food.fiber },
-                        { nutrientNumber: "269", value: food.sugar },
-                      ],
-                    };
+                    const normalizedFood = toComparableFood(food);
                     return (
                       <div
                         key={food.id}
@@ -3006,23 +2917,10 @@ export default function Nutrition() {
           <NutrientCompare
             foodA={compareFood}
             onClose={() => setCompareFood(null)}
-            libraryFoods={savedFoods.map((f) => ({
-              id: f.id,
-              description: f.name,
-              servingSize: f.serving_amount,
-              servingSizeUnit: f.serving_unit,
-              foodNutrients: [
-                { nutrientNumber: "208", value: f.calories },
-                { nutrientNumber: "203", value: f.protein },
-                { nutrientNumber: "205", value: f.carbs },
-                { nutrientNumber: "204", value: f.fat },
-                { nutrientNumber: "291", value: f.fiber },
-                { nutrientNumber: "269", value: f.sugar },
-              ],
-            }))}
+            libraryFoods={savedFoods.map(toComparableFood)}
           />
         ) : !isMobile && pinnedFood ? (
-          <UsdaNutrientCard
+          <NutrientCard
             food={pinnedFood}
             onClose={() => {
               setPinnedFood(null);
@@ -3044,7 +2942,7 @@ export default function Nutrition() {
             }
           />
         ) : !isMobile && hoveredFood ? (
-          <UsdaNutrientCard
+          <NutrientCard
             food={hoveredFood}
             onCompare={() => {
               setCompareFood(hoveredFood);
@@ -3077,7 +2975,7 @@ export default function Nutrition() {
           style={{
             position: "fixed",
             inset: 0,
-            zIndex: 400,
+            zIndex: 560,
             background: "rgba(0,0,0,0.45)",
             display: "flex",
             alignItems: "flex-end",
@@ -3161,7 +3059,7 @@ export default function Nutrition() {
                 )}
               </div>
             </div>
-            <UsdaNutrientCard
+            <NutrientCard
               food={pinnedFood}
               onCompare={() => {
                 setCompareFood(pinnedFood);
@@ -3185,7 +3083,7 @@ export default function Nutrition() {
           style={{
             position: "fixed",
             inset: 0,
-            zIndex: 400,
+            zIndex: 560,
             background: "rgba(0,0,0,0.45)",
             display: "flex",
             alignItems: "flex-end",
@@ -3215,20 +3113,7 @@ export default function Nutrition() {
             <NutrientCompare
               foodA={compareFood}
               onClose={() => setCompareFood(null)}
-              libraryFoods={savedFoods.map((f) => ({
-                id: f.id,
-                description: f.name,
-                servingSize: f.serving_amount,
-                servingSizeUnit: f.serving_unit,
-                foodNutrients: [
-                  { nutrientNumber: "208", value: f.calories },
-                  { nutrientNumber: "203", value: f.protein },
-                  { nutrientNumber: "205", value: f.carbs },
-                  { nutrientNumber: "204", value: f.fat },
-                  { nutrientNumber: "291", value: f.fiber },
-                  { nutrientNumber: "269", value: f.sugar },
-                ],
-              }))}
+              libraryFoods={savedFoods.map(toComparableFood)}
               style={{
                 position: "static",
                 boxShadow: "none",
@@ -3247,7 +3132,7 @@ export default function Nutrition() {
           style={{
             position: "fixed",
             inset: 0,
-            zIndex: 500,
+            zIndex: 560,
             background: "rgba(0,0,0,0.5)",
             display: "flex",
             alignItems: "center",
@@ -3429,6 +3314,7 @@ export default function Nutrition() {
           </div>
         </div>
       )}
+      </AddFoodSheet>
 
       {/* Combine entries modal */}
       {combineModalOpen &&
