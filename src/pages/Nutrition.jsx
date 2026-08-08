@@ -24,6 +24,15 @@ const VISIBLE_KEY = "nutrition_visible_macros";
 const GUEST_LOG_KEY = "rir0_guest_logs";
 const GUEST_GOALS_KEY = "rir0_guest_goals";
 
+// Stable client-generated id. Created once per logical entry and reused as the
+// DB idempotency key (and, for guest rows, carried through sync) so retries,
+// double-taps, and re-run syncs collapse to a single row instead of duplicating.
+function newId() {
+  return typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : "id-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+}
+
 function loadGuestEntries() {
   try {
     const raw = localStorage.getItem(GUEST_LOG_KEY);
@@ -350,6 +359,11 @@ export default function Nutrition() {
   const [libraryAmounts, setLibraryAmounts] = useState({});
   const [libraryUnits, setLibraryUnits] = useState({});
   const [savedFeedback, setSavedFeedback] = useState(false);
+  // In-flight guard: blocks duplicate writes from double-taps / re-entrant submits.
+  const submittingRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  // Pending custom-food conflict: { existing, incoming, onConfirm } drives the overwrite/cancel dialog.
+  const [foodConflict, setFoodConflict] = useState(null);
   const [formOpen, setFormOpen] = useState(false);
   const [formStep, setFormStep] = useState(-1);
   const [error, setError] = useState("");
@@ -437,6 +451,51 @@ export default function Nutrition() {
       () => setToast((t) => ({ ...t, visible: false })),
       2500,
     );
+  }
+
+  // Runs an async submit at most once at a time; ignores re-entrant calls
+  // (rapid double-tap) until the first completes.
+  async function guardedSubmit(fn) {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      await fn();
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }
+
+  // Shared logged-in "log one food" path: stamps a fresh idempotency key,
+  // upserts the row, updates local state, and toasts. `entry` is the row
+  // without user_id/idempotency_key; `onSuccess` runs path-specific cleanup
+  // (close the modal, clear an input). Guarded against double-submit.
+  async function logFoodEntry(entry, onSuccess) {
+    await guardedSubmit(async () => {
+      const {
+        data: { user: u },
+      } = await supabase.auth.getUser();
+      const { data, error } = await supabase
+        .from("nutrition_logs")
+        .upsert(
+          { ...entry, user_id: u.id, idempotency_key: newId() },
+          { onConflict: "user_id,idempotency_key", ignoreDuplicates: true },
+        )
+        .select()
+        .maybeSingle();
+      if (error) {
+        showToast("Couldn't log food — please try again", "#ef4444");
+        return;
+      }
+      if (data) {
+        const next = [...entries, data];
+        setEntries(next);
+        upsertDailyStatus(todayStr(), next, goals, u.id);
+      }
+      showToast("Food logged successfully");
+      if (onSuccess) onSuccess();
+    });
   }
 
   function openGuestGoals() {
@@ -564,9 +623,15 @@ export default function Nutrition() {
     const guestEntries = loadGuestEntries();
     clearGuestEntries();
     const syncPromises = guestEntries.map(({ id: _id, ...rest }) =>
-      supabase
-        .from("nutrition_logs")
-        .insert({ ...rest, user_id: user.id, is_planned: false }),
+      supabase.from("nutrition_logs").upsert(
+        {
+          ...rest,
+          idempotency_key: rest.idempotency_key || newId(),
+          user_id: user.id,
+          is_planned: false,
+        },
+        { onConflict: "user_id,idempotency_key", ignoreDuplicates: true },
+      ),
     );
     Promise.all(syncPromises)
       .then(() => {
@@ -796,6 +861,7 @@ export default function Nutrition() {
       const now = new Date();
       const entry = {
         id: "guest_" + Date.now(),
+        idempotency_key: newId(),
         logged_at: todayStr(),
         logged_time: now.toLocaleTimeString("en-US", {
           hour: "numeric",
@@ -821,42 +887,31 @@ export default function Nutrition() {
       return;
     }
 
-    requireAuth(async () => {
-      const {
-        data: { user: u },
-      } = await supabase.auth.getUser();
+    requireAuth(() => {
       const now = new Date();
-      const entry = {
-        user_id: u.id,
-        logged_at: todayStr(),
-        logged_time: now.toLocaleTimeString("en-US", {
-          hour: "numeric",
-          minute: "2-digit",
-          hour12: true,
-        }),
-        food_name: selectedFood.description,
-        calories: Math.round(get("calories")),
-        protein: get("protein"),
-        fat: get("fat"),
-        carbs: get("carbs"),
-        fiber: get("fiber"),
-        sugar: get("sugar"),
-        serving_amount: Number(servingInput) || null,
-        serving_unit: selectedFood.servingSize ? unit : "×",
-      };
-      const { data } = await supabase
-        .from("nutrition_logs")
-        .insert(entry)
-        .select()
-        .single();
-      if (data) {
-        const next = [...entries, data];
-        setEntries(next);
-        upsertDailyStatus(todayStr(), next, goals, u.id);
-        showToast("Food logged successfully");
-      }
-      setSelectedFood(null);
-      setServingInput("");
+      logFoodEntry(
+        {
+          logged_at: todayStr(),
+          logged_time: now.toLocaleTimeString("en-US", {
+            hour: "numeric",
+            minute: "2-digit",
+            hour12: true,
+          }),
+          food_name: selectedFood.description,
+          calories: Math.round(get("calories")),
+          protein: get("protein"),
+          fat: get("fat"),
+          carbs: get("carbs"),
+          fiber: get("fiber"),
+          sugar: get("sugar"),
+          serving_amount: Number(servingInput) || null,
+          serving_unit: selectedFood.servingSize ? unit : "×",
+        },
+        () => {
+          setSelectedFood(null);
+          setServingInput("");
+        },
+      );
     });
   }
 
@@ -924,6 +979,7 @@ export default function Nutrition() {
       const now = new Date();
       const entry = {
         id: "plan_" + Date.now(),
+        idempotency_key: newId(),
         planned: true,
         logged_at: todayStr(),
         logged_time: now.toLocaleTimeString("en-US", {
@@ -954,6 +1010,7 @@ export default function Nutrition() {
       const now = new Date();
       const entry = {
         id: "guest_" + Date.now(),
+        idempotency_key: newId(),
         logged_at: todayStr(),
         logged_time: now.toLocaleTimeString("en-US", {
           hour: "numeric",
@@ -978,43 +1035,132 @@ export default function Nutrition() {
       closeFormModal();
       return;
     }
-    requireAuth(async () => {
-      const {
-        data: { user: u },
-      } = await supabase.auth.getUser();
+    requireAuth(() => {
       const now = new Date();
-      const entry = {
-        user_id: u.id,
-        logged_at: todayStr(),
-        logged_time: now.toLocaleTimeString("en-US", {
-          hour: "numeric",
-          minute: "2-digit",
-          hour12: true,
-        }),
-        food_name: form.name.trim(),
-        calories: Number(form.calories) || 0,
-        protein: Number(form.protein) || 0,
-        fat: Number(form.fat) || 0,
-        carbs: Number(form.carbs) || 0,
-        fiber: Number(form.fiber) || 0,
-        sugar: Number(form.sugar) || 0,
-        serving_amount:
-          form.serving_amount !== "" ? Number(form.serving_amount) : null,
-        serving_unit: form.serving_unit || "g",
-      };
-      const { data } = await supabase
-        .from("nutrition_logs")
-        .insert(entry)
-        .select()
-        .single();
-      if (data) {
-        const next = [...entries, data];
-        setEntries(next);
-        upsertDailyStatus(todayStr(), next, goals, u.id);
-        showToast("Food logged successfully");
-      }
-      closeFormModal();
+      logFoodEntry(
+        {
+          logged_at: todayStr(),
+          logged_time: now.toLocaleTimeString("en-US", {
+            hour: "numeric",
+            minute: "2-digit",
+            hour12: true,
+          }),
+          food_name: form.name.trim(),
+          calories: Number(form.calories) || 0,
+          protein: Number(form.protein) || 0,
+          fat: Number(form.fat) || 0,
+          carbs: Number(form.carbs) || 0,
+          fiber: Number(form.fiber) || 0,
+          sugar: Number(form.sugar) || 0,
+          serving_amount:
+            form.serving_amount !== "" ? Number(form.serving_amount) : null,
+          serving_unit: form.serving_unit || "g",
+        },
+        () => closeFormModal(),
+      );
     });
+  }
+
+  // Normalized custom_food row: trimmed name, numeric macros, computed serving weight.
+  function buildCustomFoodPayload(u_id, src) {
+    const servingAmount =
+      src.serving_amount === "" || src.serving_amount == null
+        ? null
+        : Number(src.serving_amount);
+    const g = UNIT_TO_G[src.serving_unit];
+    return {
+      user_id: u_id,
+      name: (src.name ?? "").trim(),
+      calories: Number(src.calories) || 0,
+      protein: Number(src.protein) || 0,
+      fat: Number(src.fat) || 0,
+      carbs: Number(src.carbs) || 0,
+      fiber: Number(src.fiber) || 0,
+      sugar: Number(src.sugar) || 0,
+      serving_amount: servingAmount,
+      serving_unit: src.serving_unit || "g",
+      serving_weight_g: g && servingAmount != null ? servingAmount * g : null,
+    };
+  }
+
+  // Insert a custom food, or open the overwrite/cancel dialog if one with the
+  // same (case/space-insensitive) name already exists.
+  async function saveCustomFood(food, { onDone } = {}) {
+    const norm = food.name.toLowerCase();
+    const existing = savedFoods.find(
+      (f) => (f.name ?? "").trim().toLowerCase() === norm,
+    );
+    if (existing) {
+      setFoodConflict({ existing, incoming: food, onDone });
+      return;
+    }
+    const { data, error } = await supabase
+      .from("custom_foods")
+      .insert(food)
+      .select()
+      .single();
+    if (error) {
+      // 23505 = unique-violation: the row was created elsewhere since we loaded
+      // the library. Refetch it and surface the same conflict dialog.
+      if (error.code === "23505") {
+        const { data: rows } = await supabase
+          .from("custom_foods")
+          .select("*")
+          .eq("user_id", food.user_id)
+          .ilike("name", food.name);
+        const match = rows && rows[0];
+        if (match) {
+          setSavedFoods((prev) =>
+            prev.some((f) => f.id === match.id)
+              ? prev
+              : [...prev, match].sort((a, b) => a.name.localeCompare(b.name)),
+          );
+          setFoodConflict({ existing: match, incoming: food, onDone });
+          return;
+        }
+      }
+      showToast("Couldn't save food — please try again", "#ef4444");
+      return;
+    }
+    if (data)
+      setSavedFoods((prev) =>
+        [...prev, data].sort((a, b) => a.name.localeCompare(b.name)),
+      );
+    if (onDone) onDone();
+  }
+
+  // Confirm handler for the conflict dialog: overwrite the existing food's macros.
+  async function overwriteCustomFood() {
+    if (!foodConflict) return;
+    const { existing, incoming, onDone } = foodConflict;
+    const { data, error } = await supabase
+      .from("custom_foods")
+      .update({
+        calories: incoming.calories,
+        protein: incoming.protein,
+        fat: incoming.fat,
+        carbs: incoming.carbs,
+        fiber: incoming.fiber,
+        sugar: incoming.sugar,
+        serving_amount: incoming.serving_amount,
+        serving_unit: incoming.serving_unit,
+        serving_weight_g: incoming.serving_weight_g,
+      })
+      .eq("id", existing.id)
+      .select()
+      .single();
+    setFoodConflict(null);
+    if (error || !data) {
+      showToast("Couldn't update food — please try again", "#ef4444");
+      return;
+    }
+    setSavedFoods((prev) =>
+      prev
+        .map((f) => (f.id === data.id ? data : f))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    );
+    showToast("Food updated");
+    if (onDone) onDone();
   }
 
   function handleSaveToMyFoods() {
@@ -1026,41 +1172,23 @@ export default function Nutrition() {
       const {
         data: { user: u },
       } = await supabase.auth.getUser();
-      const already = savedFoods.some(
-        (f) => f.name.toLowerCase() === form.name.trim().toLowerCase(),
-      );
-      if (!already) {
-        const food = {
-          user_id: u.id,
-          name: form.name.trim(),
-          calories: Number(form.calories) || 0,
-          protein: Number(form.protein) || 0,
-          fat: Number(form.fat) || 0,
-          carbs: Number(form.carbs) || 0,
-          fiber: Number(form.fiber) || 0,
-          sugar: Number(form.sugar) || 0,
-          serving_amount:
-            form.serving_amount !== "" ? Number(form.serving_amount) : null,
-          serving_unit: form.serving_unit || "g",
-          serving_weight_g: (() => {
-            const g = UNIT_TO_G[form.serving_unit];
-            return g && form.serving_amount !== ""
-              ? Number(form.serving_amount) * g
-              : null;
-          })(),
-        };
-        const { data } = await supabase
-          .from("custom_foods")
-          .insert(food)
-          .select()
-          .single();
-        if (data)
-          setSavedFoods((prev) =>
-            [...prev, data].sort((a, b) => a.name.localeCompare(b.name)),
-          );
-      }
-      setSavedFeedback(true);
-      setTimeout(() => setSavedFeedback(false), 1500);
+      const food = buildCustomFoodPayload(u.id, {
+        name: form.name,
+        calories: form.calories,
+        protein: form.protein,
+        fat: form.fat,
+        carbs: form.carbs,
+        fiber: form.fiber,
+        sugar: form.sugar,
+        serving_amount: form.serving_amount,
+        serving_unit: form.serving_unit,
+      });
+      await saveCustomFood(food, {
+        onDone: () => {
+          setSavedFeedback(true);
+          setTimeout(() => setSavedFeedback(false), 1500);
+        },
+      });
     });
   }
 
@@ -1122,6 +1250,7 @@ export default function Nutrition() {
       const now = new Date();
       const entry = {
         id: "plan_" + Date.now(),
+        idempotency_key: newId(),
         planned: true,
         logged_at: todayStr(),
         logged_time: now.toLocaleTimeString("en-US", {
@@ -1159,10 +1288,7 @@ export default function Nutrition() {
 
     showToast("Logging food...", "#e0ba21");
 
-    requireAuth(async () => {
-      const {
-        data: { user: u },
-      } = await supabase.auth.getUser();
+    requireAuth(() => {
       const customAmount = Number(
         libraryAmounts[food.name] ?? food.serving_amount ?? 1,
       );
@@ -1181,62 +1307,49 @@ export default function Nutrition() {
             : customAmount;
       }
       const now = new Date();
-      const entry = {
-        user_id: u.id,
-        logged_at: todayStr(),
-        logged_time: now.toLocaleTimeString("en-US", {
-          hour: "numeric",
-          minute: "2-digit",
-          hour12: true,
-        }),
-        food_name: food.name,
-        calories: Math.round(food.calories * scale),
-        protein: Math.round(food.protein * scale * 10) / 10,
-        fat: Math.round(food.fat * scale * 10) / 10,
-        carbs: Math.round(food.carbs * scale * 10) / 10,
-        fiber: Math.round(food.fiber * scale * 10) / 10,
-        sugar: Math.round(food.sugar * scale * 10) / 10,
-        serving_amount: customAmount || food.serving_amount,
-        serving_unit:
-          !food.serving_amount || food.serving_unit === "×"
-            ? "×"
-            : selectedUnit,
-      };
-      const { data } = await supabase
-        .from("nutrition_logs")
-        .insert(entry)
-        .select()
-        .single();
-      if (data) {
-        const nextEntries = [...entries, data];
-        setEntries(nextEntries);
-        upsertDailyStatus(todayStr(), nextEntries, goals, u.id);
-        showToast("Food logged successfully");
-      }
-      setLibraryAmounts((prev) => {
-        const next = { ...prev };
-        delete next[food.name];
-        return next;
-      });
-      setLibraryUnits((prev) => {
-        const next = { ...prev };
-        delete next[food.name];
-        return next;
-      });
+      logFoodEntry(
+        {
+          logged_at: todayStr(),
+          logged_time: now.toLocaleTimeString("en-US", {
+            hour: "numeric",
+            minute: "2-digit",
+            hour12: true,
+          }),
+          food_name: food.name,
+          calories: Math.round(food.calories * scale),
+          protein: Math.round(food.protein * scale * 10) / 10,
+          fat: Math.round(food.fat * scale * 10) / 10,
+          carbs: Math.round(food.carbs * scale * 10) / 10,
+          fiber: Math.round(food.fiber * scale * 10) / 10,
+          sugar: Math.round(food.sugar * scale * 10) / 10,
+          serving_amount: customAmount || food.serving_amount,
+          serving_unit:
+            !food.serving_amount || food.serving_unit === "×"
+              ? "×"
+              : selectedUnit,
+        },
+        () => {
+          setLibraryAmounts((prev) => {
+            const next = { ...prev };
+            delete next[food.name];
+            return next;
+          });
+          setLibraryUnits((prev) => {
+            const next = { ...prev };
+            delete next[food.name];
+            return next;
+          });
+        },
+      );
     });
   }
 
   async function handleSaveEntryToMyFoods(entry) {
-    const already = savedFoods.some(
-      (f) => f.name.toLowerCase() === entry.food_name.toLowerCase(),
-    );
-    if (already) return;
     requireAuth(async () => {
       const {
         data: { user: u },
       } = await supabase.auth.getUser();
-      const food = {
-        user_id: u.id,
+      const food = buildCustomFoodPayload(u.id, {
         name: entry.food_name,
         calories: entry.calories,
         protein: entry.protein,
@@ -1246,20 +1359,10 @@ export default function Nutrition() {
         sugar: entry.sugar,
         serving_amount: entry.serving_amount,
         serving_unit: entry.serving_unit,
-        serving_weight_g: (() => {
-          const g = UNIT_TO_G[entry.serving_unit];
-          return g && entry.serving_amount ? entry.serving_amount * g : null;
-        })(),
-      };
-      const { data } = await supabase
-        .from("custom_foods")
-        .insert(food)
-        .select()
-        .single();
-      if (data)
-        setSavedFoods((prev) =>
-          [...prev, data].sort((a, b) => a.name.localeCompare(b.name)),
-        );
+      });
+      await saveCustomFood(food, {
+        onDone: () => showToast("Saved to My Foods"),
+      });
     });
   }
 
@@ -1333,10 +1436,19 @@ export default function Nutrition() {
         : null,
       serving_unit: editForm.serving_unit || "g",
     };
-    await supabase
+    const { error } = await supabase
       .from("custom_foods")
       .update(updated)
       .eq("id", editingLibraryFood.id);
+    if (error) {
+      showToast(
+        error.code === "23505"
+          ? "Another food already has that name"
+          : "Couldn't save changes — please try again",
+        "#ef4444",
+      );
+      return;
+    }
     setSavedFoods((prev) =>
       prev.map((f) =>
         f.id === editingLibraryFood.id ? { ...f, ...updated } : f,
@@ -1450,6 +1562,7 @@ export default function Nutrition() {
       toMinutes(a.logged_time) <= toMinutes(b.logged_time) ? a : b
     );
     const entry = {
+      idempotency_key: newId(),
       logged_at: todayStr(),
       logged_time: earliest.logged_time ?? new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }),
       food_name: combineName.trim() || "Combined entry",
@@ -1457,31 +1570,42 @@ export default function Nutrition() {
       serving_amount: null,
       serving_unit: "×",
     };
-    if (!user) {
-      const remaining = entries.filter((e) => !selectedEntryIds.has(e.id));
-      const final = [...remaining, { ...entry, id: "guest_" + Date.now() }];
-      setEntries(final);
-      saveGuestEntries(final);
-    } else {
-      await Promise.all(
-        ids.map((id) => supabase.from("nutrition_logs").delete().eq("id", id)),
-      );
-      const { data } = await supabase
-        .from("nutrition_logs")
-        .insert({ ...entry, user_id: user.id })
-        .select()
-        .single();
-      if (data) {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      if (!user) {
         const remaining = entries.filter((e) => !selectedEntryIds.has(e.id));
-        const final = [...remaining, data];
+        const final = [...remaining, { ...entry, id: "guest_" + Date.now() }];
         setEntries(final);
-        upsertDailyStatus(todayStr(), final, goals, user.id);
+        saveGuestEntries(final);
+      } else {
+        await Promise.all(
+          ids.map((id) => supabase.from("nutrition_logs").delete().eq("id", id)),
+        );
+        const { data } = await supabase
+          .from("nutrition_logs")
+          .upsert(
+            { ...entry, user_id: user.id },
+            { onConflict: "user_id,idempotency_key", ignoreDuplicates: true },
+          )
+          .select()
+          .maybeSingle();
+        if (data) {
+          const remaining = entries.filter((e) => !selectedEntryIds.has(e.id));
+          const final = [...remaining, data];
+          setEntries(final);
+          upsertDailyStatus(todayStr(), final, goals, user.id);
+        }
       }
+      setCombineModalOpen(false);
+      setCombineName("");
+      exitSelectionMode();
+      showToast("Entries combined!", "#5cb85c");
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
-    setCombineModalOpen(false);
-    setCombineName("");
-    exitSelectionMode();
-    showToast("Entries combined!", "#5cb85c");
   }
 
   async function markPlanItemComplete(item) {
@@ -2517,6 +2641,7 @@ export default function Nutrition() {
             <button
               type="button"
               onClick={handleLogSelectedFood}
+              disabled={submitting}
               style={{
                 marginTop: 12,
                 background: "#ff8c42",
@@ -2525,7 +2650,8 @@ export default function Nutrition() {
                 borderRadius: 8,
                 padding: "9px 22px",
                 fontWeight: 600,
-                cursor: "pointer",
+                cursor: submitting ? "default" : "pointer",
+                opacity: submitting ? 0.6 : 1,
                 fontSize: 14,
               }}
             >
@@ -3440,6 +3566,7 @@ export default function Nutrition() {
                   </button>
                   <button
                     onClick={handleCombineSelected}
+                    disabled={submitting}
                     style={{
                       flex: 2,
                       padding: "10px 0",
@@ -3449,7 +3576,8 @@ export default function Nutrition() {
                       color: "#fff",
                       fontSize: 14,
                       fontWeight: 700,
-                      cursor: "pointer",
+                      cursor: submitting ? "default" : "pointer",
+                      opacity: submitting ? 0.6 : 1,
                     }}
                   >
                     Combine
@@ -3461,6 +3589,61 @@ export default function Nutrition() {
         })()}
 
       {/* Remove plan item confirmation modal */}
+      {foodConflict && (
+        <div
+          onMouseDown={() => setFoodConflict(null)}
+          style={{ position: "fixed", inset: 0, zIndex: 700, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+        >
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            style={{ background: "#fff", borderRadius: 16, padding: "22px 20px 24px", width: "100%", maxWidth: 400 }}
+          >
+            <p style={{ margin: "0 0 4px", fontWeight: 700, fontSize: 15, color: "#333" }}>
+              “{foodConflict.existing.name}” is already saved
+            </p>
+            <p style={{ margin: "0 0 18px", fontSize: 13, color: "#666" }}>
+              A food with this name is already in My Foods. Overwrite its values?
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 16, marginBottom: 8 }}>
+              <span style={{ width: 56, textAlign: "right", fontSize: 11, fontWeight: 600, color: "#bbb", textTransform: "uppercase", letterSpacing: "0.05em" }}>Current</span>
+              <span style={{ width: 56, textAlign: "right", fontSize: 11, fontWeight: 600, color: "#ff8c42", textTransform: "uppercase", letterSpacing: "0.05em" }}>New</span>
+            </div>
+            {MACROS.map((m) => {
+              const cur = Number(foodConflict.existing[m.key] ?? 0);
+              const nxt = Number(foodConflict.incoming[m.key] ?? 0);
+              const changed = cur !== nxt;
+              const fix = (v) => v.toFixed(m.key === "calories" ? 0 : 1);
+              return (
+                <div key={m.key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, fontSize: 13 }}>
+                  <span style={{ color: "#333", display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ width: 7, height: 7, borderRadius: "50%", background: m.color, display: "inline-block" }} />
+                    {m.label}
+                  </span>
+                  <span style={{ display: "flex", gap: 16 }}>
+                    <span style={{ width: 56, textAlign: "right", color: "#999" }}>{fix(cur)}</span>
+                    <span style={{ width: 56, textAlign: "right", fontWeight: changed ? 700 : 400, color: changed ? "#333" : "#999" }}>{fix(nxt)}</span>
+                  </span>
+                </div>
+              );
+            })}
+            <div style={{ display: "flex", gap: 10, marginTop: 20 }}>
+              <button
+                onClick={() => setFoodConflict(null)}
+                style={{ flex: 1, padding: "10px 0", border: "1px solid #ddd", borderRadius: 8, background: "#fff", fontSize: 14, cursor: "pointer", color: "#555" }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={overwriteCustomFood}
+                style={{ flex: 2, padding: "10px 0", border: "none", borderRadius: 8, background: "#ff8c42", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer" }}
+              >
+                Overwrite
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {removePlanConfirm && (() => {
         const remaining = dayPlanItems.filter(i => i.id !== removePlanConfirm.id);
         const newDayPlanTotals = MACROS.reduce((acc, m) => {
@@ -4929,6 +5112,7 @@ export default function Nutrition() {
               } = await supabase.auth.getUser();
               const toInsert = plannedEntries.map((e) => ({
                 user_id: u.id,
+                idempotency_key: e.idempotency_key || newId(),
                 logged_at: e.logged_at,
                 logged_time: e.logged_time,
                 food_name: e.food_name,
@@ -4943,9 +5127,12 @@ export default function Nutrition() {
               }));
               const { data } = await supabase
                 .from("nutrition_logs")
-                .insert(toInsert)
+                .upsert(toInsert, {
+                  onConflict: "user_id,idempotency_key",
+                  ignoreDuplicates: true,
+                })
                 .select();
-              if (data) {
+              if (data && data.length) {
                 const next = [...entries, ...data];
                 setEntries(next);
                 upsertDailyStatus(todayStr(), next, goals, u.id);
@@ -4979,6 +5166,7 @@ export default function Nutrition() {
             if (user) {
               const toInsert = plannedEntries.map((e) => ({
                 user_id: user.id,
+                idempotency_key: e.idempotency_key || newId(),
                 logged_at: todayStr(),
                 logged_time: e.logged_time,
                 food_name: e.food_name,
@@ -4994,9 +5182,13 @@ export default function Nutrition() {
               }));
               const { data } = await supabase
                 .from("nutrition_logs")
-                .insert(toInsert)
+                .upsert(toInsert, {
+                  onConflict: "user_id,idempotency_key",
+                  ignoreDuplicates: true,
+                })
                 .select();
-              if (data) setDayPlanItems((prev) => [...prev, ...data]);
+              if (data && data.length)
+                setDayPlanItems((prev) => [...prev, ...data]);
             } else {
               const items = plannedEntries.map((e) => ({
                 ...e,
@@ -5061,7 +5253,7 @@ export default function Nutrition() {
                     or discard?
                   </p>
                   <button
-                    onClick={logAll}
+                    onClick={() => guardedSubmit(logAll)}
                     style={{
                       width: "100%",
                       padding: "13px 0",
@@ -5078,7 +5270,7 @@ export default function Nutrition() {
                     {logLabel}
                   </button>
                   <button
-                    onClick={setPlan}
+                    onClick={() => guardedSubmit(setPlan)}
                     style={{
                       width: "100%",
                       padding: "13px 0",
@@ -5453,7 +5645,7 @@ export default function Nutrition() {
                     Discard
                   </button>
                   <button
-                    onClick={setPlan}
+                    onClick={() => guardedSubmit(setPlan)}
                     style={{
                       flex: 2,
                       padding: "10px 0",
@@ -5469,7 +5661,7 @@ export default function Nutrition() {
                     Set as Today's Plan
                   </button>
                   <button
-                    onClick={logAll}
+                    onClick={() => guardedSubmit(logAll)}
                     style={{
                       flex: 2,
                       padding: "10px 0",
@@ -6200,6 +6392,7 @@ export default function Nutrition() {
                     >
                       <button
                         onClick={() => handleAdd(null)}
+                        disabled={submitting}
                         style={{
                           padding: "12px 0",
                           border: "none",
@@ -6208,7 +6401,8 @@ export default function Nutrition() {
                           color: "#fff",
                           fontSize: 14,
                           fontWeight: 700,
-                          cursor: "pointer",
+                          cursor: submitting ? "default" : "pointer",
+                          opacity: submitting ? 0.6 : 1,
                         }}
                       >
                         + Add to Log
