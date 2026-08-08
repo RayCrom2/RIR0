@@ -310,9 +310,27 @@ export default function FoodImportModal({ open, onClose, onImported }) {
 
     const newFoods = [];
     if (toInsert.length > 0) {
-      const { data } = await supabase.from("custom_foods")
-        .insert(toInsert.map(f => ({ user_id: user.id, name: f.name, calories: f.calories, protein: f.protein, carbs: f.carbs, fat: f.fat, fiber: f.fiber, sugar: f.sugar, ...buildServingFields(f) })))
-        .select();
+      // Trim stored names and drop intra-batch duplicates (by normalized name)
+      // so a single import can't create rows the unique index would reject.
+      const seen = new Set();
+      const rows = [];
+      for (const f of toInsert) {
+        const name = (f.name ?? "").trim();
+        const key = name.toLowerCase();
+        if (!name || seen.has(key)) continue;
+        seen.add(key);
+        rows.push({ user_id: user.id, name, calories: f.calories, protein: f.protein, carbs: f.carbs, fat: f.fat, fiber: f.fiber, sugar: f.sugar, ...buildServingFields(f) });
+      }
+      const { data, error } = await supabase.from("custom_foods").insert(rows).select();
+      if (error) {
+        setImporting(false);
+        setError(
+          error.code === "23505"
+            ? "Some of these foods are already saved. Close and reopen to refresh, then try again."
+            : "Couldn't import foods — please try again.",
+        );
+        return;
+      }
       if (data) { newFoods.push(...data); added += data.length; }
     }
     for (const food of toReplace) {
